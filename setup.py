@@ -9,8 +9,9 @@ setup(
     url="https://github.com//MemPy",
     packages=find_packages(),
     install_requires=[
-        # 可选依赖，用于汇编指令转换
-        # "keystone-engine"
+        "keystone-engine"
+        "PythonOverlayLib",
+        "pywin32"
     ],
     classifiers=[
         "Programming Language :: Python :: 3",
