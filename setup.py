@@ -9,7 +9,7 @@ setup(
     url="https://github.com//MemPy",
     packages=find_packages(),
     install_requires=[
-        "keystone-engine"
+        "keystone-engine",
         "PythonOverlayLib",
         "pywin32"
     ],
