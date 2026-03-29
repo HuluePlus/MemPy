@@ -48,8 +48,18 @@ class KeyboardHook(QObject):
     
     def _keyboard_callback(self, nCode, wParam, lParam):
         if nCode >= 0 and wParam == win32con.WM_KEYDOWN:
-            # 从 lParam 中获取虚拟键码
-            vk_code = ctypes.c_int.from_address(ctypes.addressof(lParam.contents)).value
+            # 定义 KBDLLHOOKSTRUCT 结构体
+            class KBDLLHOOKSTRUCT(ctypes.Structure):
+                _fields_ = [
+                    ('vkCode', ctypes.c_int),
+                    ('scanCode', ctypes.c_int),
+                    ('flags', ctypes.c_int),
+                    ('time', ctypes.c_int),
+                    ('dwExtraInfo', ctypes.c_void_p)
+                ]
+            # 解析 lParam 指向的结构体
+            kbd_struct = ctypes.cast(lParam, ctypes.POINTER(KBDLLHOOKSTRUCT)).contents
+            vk_code = kbd_struct.vkCode
             self.key_pressed.emit(vk_code)
         return ctypes.windll.user32.CallNextHookEx(self.hook_id, nCode, wParam, lParam)
     
@@ -65,6 +75,52 @@ class KeyboardHook(QObject):
     
     def stop(self):
         # 移除键盘钩子
+        if self.hook_id:
+            ctypes.windll.user32.UnhookWindowsHookEx(self.hook_id)
+            self.hook_id = None
+
+# 全局鼠标钩子类
+class MouseHook(QObject):
+    mouse_event = pyqtSignal(int, int, int)  # 发送事件类型, x, y
+    
+    def __init__(self):
+        super().__init__()
+        self.hook_id = None
+        # 定义回调函数类型
+        self.HOOKPROC = ctypes.CFUNCTYPE(ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.POINTER(ctypes.c_void_p))
+        # 创建回调函数
+        self.callback = self.HOOKPROC(self._mouse_callback)
+    
+    def _mouse_callback(self, nCode, wParam, lParam):
+        if nCode >= 0:
+            # 定义 MSLLHOOKSTRUCT 结构体
+            class MSLLHOOKSTRUCT(ctypes.Structure):
+                _fields_ = [
+                    ('pt', ctypes.wintypes.POINT),
+                    ('mouseData', ctypes.c_uint32),
+                    ('flags', ctypes.c_uint32),
+                    ('time', ctypes.c_uint32),
+                    ('dwExtraInfo', ctypes.c_void_p)
+                ]
+            # 解析 lParam 指向的结构体
+            ms_struct = ctypes.cast(lParam, ctypes.POINTER(MSLLHOOKSTRUCT)).contents
+            x = ms_struct.pt.x
+            y = ms_struct.pt.y
+            self.mouse_event.emit(wParam, x, y)
+        return ctypes.windll.user32.CallNextHookEx(self.hook_id, nCode, wParam, lParam)
+    
+    def start(self):
+        # 设置全局鼠标钩子
+        hModule = win32api.GetModuleHandle(None)
+        self.hook_id = ctypes.windll.user32.SetWindowsHookExA(
+            win32con.WH_MOUSE_LL,
+            self.callback,
+            ctypes.c_void_p(hModule),
+            0
+        )
+    
+    def stop(self):
+        # 移除鼠标钩子
         if self.hook_id:
             ctypes.windll.user32.UnhookWindowsHookEx(self.hook_id)
             self.hook_id = None
@@ -140,10 +196,10 @@ class GameMenu:
         item.trigger_timer.timeout.connect(lambda: setattr(item, 'trigger_active', False))
         item.trigger_timer.start(300)  # 300ms 后恢复
     
-    def get_draw_objects(self, x=20, y=100, font_size=16, line_height=25):
+    def get_draw_objects(self, x=20, y=100, font_size=12, line_height=18, padding=5):
         """获取绘制对象列表"""
         objects = []
-        current_y = y
+        current_y = y + padding  # 添加顶部padding
         for i, item in enumerate(self.items):
             # 触发式功能显示不同的标记
             if item.is_trigger:
@@ -157,7 +213,9 @@ class GameMenu:
             else:
                 color = RgbaColor(255, 0, 0, 255) if item.enabled else RgbaColor(255, 255, 255, 255)
             
-            objects.append(DrawText(Vector2D(x, current_y), text, color, font_size))
+            # 调整位置，使其与背景对齐
+            adjusted_y = int(current_y + font_size * 0.8)  # 调整垂直位置，使其在背景中垂直居中，并转换为整数
+            objects.append(DrawText(Vector2D(x + padding, adjusted_y), text, color, font_size))  # 添加左侧padding
             current_y += line_height
         return objects
     
@@ -176,12 +234,20 @@ class OverlayWindow(QWidget):
         self.refresh_timeout = refresh_timeout
         self.hide_when_invisible = hide_when_invisible
         self.menu = GameMenu()
+        self.menu_visible = False  # 菜单显示状态
+        # MOD 图标相关变量
+        self.mod_icon_pos = (10, 10)  # MOD 图标位置
+        self.mod_icon_radius = 20  # MOD 图标半径
+        self.is_dragging = False  # 是否正在拖动
+        self.drag_start_pos = (0, 0)  # 拖动起始位置
+        self.click_pos = (0, 0)  # 点击位置，用于判断是否为点击还是拖动
+        self.has_moved = False  # 是否有移动
 
         # Qt 窗口标志：无边框、置顶、工具窗口
+        # 移除 Qt.Tool 标志，因为它可能会影响鼠标事件的捕获
         self.setWindowFlags(
             Qt.FramelessWindowHint |
-            Qt.WindowStaysOnTopHint |
-            Qt.Tool
+            Qt.WindowStaysOnTopHint
         )
         # 透明背景（Qt 内部通过 DWM 实现，不需要手动分层）
         self.setAttribute(Qt.WA_TranslucentBackground)
@@ -211,26 +277,97 @@ class OverlayWindow(QWidget):
         self.keyboard_hook = KeyboardHook()
         self.keyboard_hook.key_pressed.connect(self.on_key_pressed)
         self.keyboard_hook.start()
+        
+        # 初始化全局鼠标钩子
+        self.mouse_hook = MouseHook()
+        self.mouse_hook.mouse_event.connect(self.on_mouse_event)
+        self.mouse_hook.start()
     
     def on_key_pressed(self, vk_code):
         """处理全局键盘事件"""
+        # Insert 键（虚拟键码 45），用于切换菜单显示/隐藏
+        if vk_code == 45:
+            self.menu_visible = not self.menu_visible
+            print(f"菜单 {'已显示' if self.menu_visible else '已隐藏'}")
+            return
+        
         # F1-F12 键的虚拟键码范围
         if 112 <= vk_code <= 123:
-            index = vk_code - 112  # F1=112, F2=113, ..., F12=123
-            self.menu.toggle_item(index)
+            # 只有当菜单可见时，才处理 F1-F12 键
+            if self.menu_visible:
+                index = vk_code - 112  # F1=112, F2=113, ..., F12=123
+                self.menu.toggle_item(index)
     
     def closeEvent(self, event):
         """窗口关闭时清理"""
         self.keyboard_hook.stop()
+        self.mouse_hook.stop()
         super().closeEvent(event)
+    
+    def on_mouse_event(self, event_type, x, y):
+        """处理全局鼠标事件"""
+        # 转换屏幕坐标为窗口坐标
+        window_rect = win32gui.GetWindowRect(self.hwnd)
+        window_x, window_y, _, _ = window_rect
+        local_x = x - window_x
+        local_y = y - window_y
+        
+        # 处理鼠标事件
+        if event_type == win32con.WM_LBUTTONDOWN:
+            # 鼠标左键按下，检查是否在MOD图标区域内
+            if self._is_point_in_mod_icon(local_x, local_y):
+                # 点击了MOD图标
+                self.click_pos = (local_x, local_y)
+                self.has_moved = False
+                self.is_dragging = True
+                self.drag_start_pos = (local_x - self.mod_icon_pos[0], local_y - self.mod_icon_pos[1])
+        elif event_type == win32con.WM_MOUSEMOVE:
+            # 鼠标移动，只要在拖动状态就处理
+            if self.is_dragging:
+                new_x = local_x - self.drag_start_pos[0]
+                new_y = local_y - self.drag_start_pos[1]
+                
+                # 检查是否有移动
+                if abs(local_x - self.click_pos[0]) > 5 or abs(local_y - self.click_pos[1]) > 5:
+                    self.has_moved = True
+                
+                # 确保图标不会移出窗口
+                window_width = self.width()
+                window_height = self.height()
+                icon_width = self.mod_icon_radius * 2
+                
+                new_x = max(0, min(new_x, window_width - icon_width))
+                new_y = max(0, min(new_y, window_height - icon_width - 20))  # 减去 20 是为了给提示文字留空间
+                
+                # 更新图标位置
+                self.mod_icon_pos = (new_x, new_y)
+                # 触发重绘
+                self.update()
+        elif event_type == win32con.WM_LBUTTONUP:
+            # 鼠标左键释放，只要在拖动状态就处理
+            if self.is_dragging:
+                # 如果没有移动，则认为是点击
+                if not self.has_moved:
+                    # 切换菜单显示/隐藏
+                    self.menu_visible = not self.menu_visible
+                    print(f"菜单 {'已显示' if self.menu_visible else '已隐藏'}")
+                    # 触发重绘
+                    self.update()
+                
+                # 重置状态
+                self.is_dragging = False
+                self.has_moved = False
     
     def get_menu(self):
         """获取菜单对象"""
         return self.menu
 
     def _set_window_style(self):
-        """设置 Windows 扩展样式：穿透 + 禁止激活 + 工具窗口（不分层）"""
+        """设置 Windows 扩展样式：穿透 + 禁止激活 + 工具窗口
+        保持 WS_EX_TRANSPARENT 样式，让鼠标事件能够透传
+        """
         current_style = user32.GetWindowLongW(self.hwnd, GWL_EXSTYLE)
+        # 保持 WS_EX_TRANSPARENT，确保鼠标事件能够透传
         new_style = current_style | WS_EX_TRANSPARENT | WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW
         user32.SetWindowLongW(self.hwnd, GWL_EXSTYLE, new_style)
         user32.SetWindowPos(self.hwnd, 0, 0, 0, 0, 0,
@@ -350,16 +487,163 @@ class OverlayWindow(QWidget):
                     painter.setFont(font)
                     painter.drawText(obj.position.x, obj.position.y, obj.text)
         
-        # 绘制功能菜单
-        menu_objects = self.menu.get_draw_objects()
-        for obj in menu_objects:
-            if isinstance(obj, DrawText):
-                painter.setPen(QColor(obj.color.r, obj.color.g, obj.color.b, obj.color.a))
-                font = QFont("Arial", obj.font_size)
-                painter.setFont(font)
-                painter.drawText(obj.position.x, obj.position.y, obj.text)
+        # 绘制悬浮的 MOD 圆形图标（左上角）
+        self._draw_mod_icon(painter)
+        
+        # 只有当菜单可见时，才绘制功能菜单
+        if self.menu_visible:
+            # 计算菜单位置，在 MOD 图标的正下方
+            mod_x, mod_y = self.mod_icon_pos
+            menu_x = mod_x
+            menu_y = mod_y + self.mod_icon_radius * 2 + 10  # 10 是间距
+            
+            # 设置padding值
+            padding = 5
+            
+            # 获取菜单对象
+            menu_objects = self.menu.get_draw_objects(x=menu_x, y=menu_y, padding=padding)
+            
+            if menu_objects:
+                # 计算菜单背景大小
+                max_width = 200  # 固定宽度
+                line_height = 18  # 行高
+                height = len(menu_objects) * line_height + padding * 2  # 计算总高度，包括上下padding
+                
+                # 绘制半透明背景
+                painter.setBrush(QColor(0, 0, 0, 180))  # 黑色半透明背景
+                painter.setPen(QColor(255, 255, 255, 200))  # 白色边框
+                painter.drawRect(menu_x - 5, menu_y - 5, max_width + 10, height + 10)
+            
+            # 绘制菜单项
+            for obj in menu_objects:
+                if isinstance(obj, DrawText):
+                    painter.setPen(QColor(obj.color.r, obj.color.g, obj.color.b, obj.color.a))
+                    font = QFont("Arial", obj.font_size)
+                    painter.setFont(font)
+                    painter.drawText(obj.position.x, obj.position.y, obj.text)
         
         painter.end()
+    
+    def _draw_mod_icon(self, painter):
+        """绘制悬浮的 MOD 圆形图标"""
+        # 使用可拖动的位置
+        x, y = self.mod_icon_pos
+        radius = self.mod_icon_radius
+        
+        # 绘制圆形背景
+        painter.setBrush(QColor(0, 100, 255, 200))
+        painter.setPen(QColor(255, 255, 255, 255))
+        painter.drawEllipse(x, y, radius * 2, radius * 2)
+        
+        # 绘制文字
+        painter.setPen(QColor(255, 255, 255, 255))
+        font = QFont("Arial", 12, QFont.Bold)
+        painter.setFont(font)
+        painter.drawText(x, y, radius * 2, radius * 2, Qt.AlignCenter, "MOD")
+        
+        # 绘制提示文字
+        painter.setFont(QFont("Arial", 10))
+        painter.drawText(x, y + radius * 2 + 5, "按 Insert 显示菜单")
+    
+    def _is_point_in_menu_area(self, x, y):
+        """检查点是否在菜单区域内"""
+        if not self.menu_visible:
+            return False
+        
+        mod_x, mod_y = self.mod_icon_pos
+        menu_x = mod_x
+        menu_y = mod_y + self.mod_icon_radius * 2 + 10
+        
+        # 菜单区域大小
+        menu_width = 210  # 200 + 左右padding
+        menu_height = len(self.menu.items) * 18 + 10 * 2 + 10  # 选项高度 + 上下padding + 额外间距
+        
+        # 检查点是否在菜单矩形区域内
+        return (menu_x - 5 <= x <= menu_x - 5 + menu_width and 
+                menu_y - 5 <= y <= menu_y - 5 + menu_height)
+    
+    def _is_point_in_mod_icon(self, x, y):
+        """检查点是否在MOD图标区域内"""
+        mod_x, mod_y = self.mod_icon_pos
+        radius = self.mod_icon_radius
+        center_x = mod_x + radius
+        center_y = mod_y + radius
+        
+        # 计算鼠标到图标中心的距离
+        distance = ((x - center_x) ** 2 + (y - center_y) ** 2) ** 0.5
+        return distance <= radius
+    
+    def mousePressEvent(self, event):
+        """处理鼠标按下事件"""
+        mouse_x = event.x()
+        mouse_y = event.y()
+        
+        # 检查是否点击了 MOD 图标
+        if self._is_point_in_mod_icon(mouse_x, mouse_y):
+            # 点击了 MOD 图标
+            # 记录点击位置
+            self.click_pos = (mouse_x, mouse_y)
+            self.has_moved = False
+            
+            # 准备拖动
+            self.is_dragging = True
+            self.drag_start_pos = (mouse_x - self.mod_icon_pos[0], mouse_y - self.mod_icon_pos[1])
+            # 处理事件，阻止透传
+            event.accept()
+        else:
+            # 点击了其他区域，透传事件
+            event.ignore()
+    
+    def mouseMoveEvent(self, event):
+        """处理鼠标移动事件"""
+        if self.is_dragging:
+            # 计算新位置
+            mouse_x = event.x()
+            mouse_y = event.y()
+            new_x = mouse_x - self.drag_start_pos[0]
+            new_y = mouse_y - self.drag_start_pos[1]
+            
+            # 检查是否有移动
+            if abs(mouse_x - self.click_pos[0]) > 5 or abs(mouse_y - self.click_pos[1]) > 5:
+                self.has_moved = True
+            
+            # 确保图标不会移出窗口
+            window_width = self.width()
+            window_height = self.height()
+            icon_width = self.mod_icon_radius * 2
+            
+            new_x = max(0, min(new_x, window_width - icon_width))
+            new_y = max(0, min(new_y, window_height - icon_width - 20))  # 减去 20 是为了给提示文字留空间
+            
+            # 更新图标位置
+            self.mod_icon_pos = (new_x, new_y)
+            # 触发重绘
+            self.update()
+            # 处理事件，阻止透传
+            event.accept()
+        else:
+            # 没有在拖动，透传事件
+            event.ignore()
+    
+    def mouseReleaseEvent(self, event):
+        """处理鼠标释放事件"""
+        if self.is_dragging:
+            # 如果没有移动，则认为是点击
+            if not self.has_moved:
+                # 切换菜单显示/隐藏
+                self.menu_visible = not self.menu_visible
+                print(f"菜单 {'已显示' if self.menu_visible else '已隐藏'}")
+                # 触发重绘
+                self.update()
+            
+            # 重置状态
+            self.is_dragging = False
+            self.has_moved = False
+            # 处理事件，阻止透传
+            event.accept()
+        else:
+            # 没有在拖动，透传事件
+            event.ignore()
 
 class OverlayApp:
     def __init__(self, target_window_title, drawlist_callback, refresh_timeout=16, hide_when_invisible=True):
