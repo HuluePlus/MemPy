@@ -1,0 +1,42 @@
+# 字节码
+__pycache__/
+*.py[cod]
+*$py.class
+
+# 测试和覆盖率报告
+coverage/
+.coverage
+.tox/
+.pytest_cache/
+
+# 环境
+.env
+.venv
+venv/
+env/
+
+# IDE 和编辑器
+.vscode/
+.idea/
+*.swp
+*.swo
+*~
+
+# 操作系统
+.DS_Store
+Thumbs.db
+
+# 构建和分发
+build/
+dist/
+*.egg-info/
+
+# 日志
+*.log
+
+# 临时文件
+*.tmp
+*.temp
+
+# 本地配置文件
+local_settings.py
