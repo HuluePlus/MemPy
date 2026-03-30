@@ -5,14 +5,8 @@
 这个示例展示了如何使用 overlay.py 框架创建一个植物大战僵尸的游戏覆盖层
 """
 
-import sys
-import os
-
-# 添加当前目录到 Python 路径
-sys.path.append(os.path.dirname(os.path.abspath(__file__)))
-
-from overlay import OverlayApp, RgbaColor, Vector2D, DrawText
-from process import Process
+from MemPy import Process
+from MemPy.overlay import OverlayApp, RgbaColor, Vector2D, DrawText
 
 def pvz_drawing_callback():
     """绘制回调函数"""

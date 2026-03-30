@@ -1,7 +1,7 @@
 import ctypes
 import os
 from ctypes import wintypes
-from memory import Memory
+from .memory import Memory
 
 # 尝试导入 keystone-engine 用于汇编转换
 try:
